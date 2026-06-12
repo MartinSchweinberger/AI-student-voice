@@ -1,0 +1,1006 @@
+---
+title: "AI Feedback Study: Data Preparation and Metadiscourse Analysis"
+subtitle: "Loading, reshaping, counting, and visualising metadiscourse features"
+author: "Martin Schweinberger"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-title: "Contents"
+    number-sections: true
+    code-fold: true
+    code-tools: true
+    theme: cosmo
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Overview
+
+This notebook covers the full first-stage analysis of a project examining
+how students use AI feedback on their academic writing. It proceeds in the
+following steps:
+
+1. Load the raw dataset from Excel and assign student identifiers
+2. Reshape from wide to long format (one row per text version)
+3. Strip student annotation tags (`[AI]`, `[ME]`, `[MINE]`) from final texts
+   before any counting, so tags do not inflate metadiscourse counts
+4. Count total words per text
+5. Define the metadiscourse word list and count category matches
+6. Assign revision pathway labels based on tag presence (detected before stripping)
+7. Combine engagement sub-categories into a single composite measure
+8. Normalise all counts to frequency per 1,000 words
+9. Produce publication-ready figures for RQ1 and RQ2
+10. Save the analysis-ready dataset
+
+The raw data file (`20260531_Data_Set_RAW_HT.xlsx`, in `data/`) contains two
+columns: `original_text` (student writing before AI feedback) and
+`final_text` (student writing after AI feedback), with one row per student.
+
+---
+
+## Setup
+
+```{r}
+#| label: setup
+
+library(readxl)       # Read .xlsx files
+library(tidyverse)    # dplyr, tidyr, stringr, ggplot2, etc.
+library(here)         # Robust file paths relative to .Rproj root
+```
+
+---
+
+## Load and inspect the raw data
+
+The sheet name `ORIGIN _fiNAL` must be quoted exactly (note the space before
+the underscore). Setting `col_types = "text"` prevents Excel from
+misinterpreting any cell.
+
+```{r}
+#| label: load-data
+
+raw <- read_excel(
+  path      = here("data", "20260531_Data Set_RAW_HT.xlsx"),
+  sheet     = "ORIGIN _fiNAL",
+  col_types = "text"
+) |>
+  select(original_text, final_text)
+
+glimpse(raw)
+```
+
+```{r}
+#| label: check-missing
+
+raw |>
+  summarise(
+    n_rows          = n(),
+    n_missing_orig  = sum(is.na(original_text)),
+    n_missing_final = sum(is.na(final_text))
+  )
+```
+
+::: callout-note
+If either missing count is greater than zero, inspect those rows before
+proceeding. Missing texts produce `NA` word counts and zero metadiscourse
+matches, which silently distort summary statistics.
+:::
+
+---
+
+## Assign student identifiers
+
+Each row represents one student. A zero-padded ID (e.g. `S001`) is added
+before pivoting so individual responses can be traced after reshaping.
+
+```{r}
+#| label: add-id
+
+raw <- raw |>
+  mutate(
+    student_id = paste0("S", str_pad(row_number(), width = 3, pad = "0"))
+  ) |>
+  relocate(student_id)
+```
+
+---
+
+## Reshape to long format
+
+Each student contributed two text versions (original and final). Pivoting to
+long format places each version on its own row, with a `version` factor
+column distinguishing them.
+
+```{r}
+#| label: pivot-long
+
+long <- raw |>
+  pivot_longer(
+    cols      = c(original_text, final_text),
+    names_to  = "version",
+    values_to = "text"
+  ) |>
+  mutate(
+    version = recode(version,
+      "original_text" = "original",
+      "final_text"    = "final"
+    ),
+    version = factor(version, levels = c("original", "final"))
+  )
+
+glimpse(long)
+```
+
+The reshaped data has `r nrow(long)` rows (`r nrow(raw)` students × 2 versions).
+
+---
+
+## Assign revision pathway labels
+
+**This step must happen before tag stripping**, because the pathway
+classification depends on detecting `[AI]` and `[ME]` tags in the raw text.
+Original texts receive `NA` — they carry no tags.
+
+```{r}
+#| label: assign-pathway
+
+long <- long |>
+  mutate(
+    type = case_when(
+      version == "original"                                          ~ NA_character_,
+      str_detect(text, "\\[AI\\]") & !str_detect(text, "\\[ME\\]") ~ "AI_only",
+      str_detect(text, "\\[AI\\]") & str_detect(text, "\\[ME\\]")  ~ "AI_assisted",
+      str_detect(text, "\\[ME\\]") & !str_detect(text, "\\[AI\\]") ~ "student_only",
+      .default = NA_character_
+    )
+  )
+
+# Report group sizes
+long |>
+  filter(version == "final") |>
+  count(type, name = "n_texts") |>
+  mutate(pct = round(n_texts / sum(n_texts) * 100, 1)) |>
+  arrange(desc(n_texts))
+```
+
+```{r}
+#| label: assign-pathway2
+
+# Two-level pathway variable: AI_only vs AI_mediated (AI_assisted + student_only).
+# Use when any three-way group is too small for reliable comparison.
+long <- long |>
+  mutate(
+    pathway2 = case_when(
+      type == "AI_only"                           ~ "AI only",
+      type %in% c("AI_assisted", "student_only") ~ "AI mediated",
+      TRUE                                        ~ NA_character_
+    )
+  )
+
+long |>
+  filter(version == "final") |>
+  count(pathway2, name = "n_texts") |>
+  mutate(pct = round(n_texts / sum(n_texts) * 100, 1))
+```
+
+::: callout-note
+Inspect the group counts above. If any three-pathway group has fewer than
+~10 texts, use `pathway2` (two levels) in RQ2 figures instead of `type`.
+The RQ2 figures below use `type` by default.
+:::
+
+---
+
+## Strip annotation tags from text
+
+Students tagged their revisions with `[AI]`, `[ME]`, and `[MINE]` as part of
+the study protocol. These bracket tags are **not** part of the students'
+academic writing — they are metadata markers. They must be removed before
+counting metadiscourse features, otherwise:
+
+- `[ME]` would be counted as the pronoun *me* (a self-mention marker)
+- `[MINE]` would be counted as the pronoun *mine* (a self-mention marker)
+- Any future tag additions could similarly inflate other categories
+
+The pathway classification above used the raw text to detect tags; stripping
+happens here, after that step, and applies only to final texts. Original texts
+contain no tags and are unaffected.
+
+```{r}
+#| label: strip-tags
+
+long <- long |>
+  mutate(
+    # Remove all bracket annotation tags: [AI], [ME], [MINE], and any similar
+    # tags of the form [WORD] that may appear in the data
+    text = str_remove_all(text, "\\[[A-Z]+\\]")
+  )
+
+# Verify: no tags remain in any text
+n_remaining <- sum(str_detect(long$text, "\\[[A-Z]+\\]"), na.rm = TRUE)
+cat("Texts still containing bracket tags after stripping:", n_remaining, "\n")
+```
+
+::: callout-important
+**This is the fix for the tag-inflation issue raised in code review.**
+All metadiscourse counts below are computed on tag-stripped text. The
+pathway labels (`type`, `pathway2`) were assigned from the raw text before
+stripping, so they are unaffected.
+:::
+
+---
+
+## Count total words
+
+Word count is computed on the tag-stripped text. The pattern `\\S+` matches
+any whitespace-delimited token and is robust to multiple spaces and line breaks.
+
+```{r}
+#| label: word-count
+
+long <- long |>
+  mutate(n_words = str_count(text, "\\S+"))
+
+long |>
+  group_by(version) |>
+  summarise(
+    n          = n(),
+    mean_words = round(mean(n_words, na.rm = TRUE), 1),
+    sd_words   = round(sd(n_words,   na.rm = TRUE), 1),
+    min_words  = min(n_words,  na.rm = TRUE),
+    max_words  = max(n_words,  na.rm = TRUE)
+  )
+```
+
+---
+
+## Define the metadiscourse word list
+
+Target items are organised into eight categories drawn from Hyland's (2005)
+interactional metadiscourse model, as specified in `Target_Word_List.docx`.
+
+### Matching strategy
+
+**Phrase-first masking**: Multi-word phrases are matched and their tokens
+replaced with `_MASKED_` placeholders before single-word items are counted,
+preventing a phrase match from also inflating individual word counts.
+
+**Overlapping categories**: Items listed in multiple categories (e.g.,
+`"clearly"` under both Boosters and Attitude markers) are counted
+independently in each. This is a deliberate project coding decision.
+
+**Case-insensitive, whole-word matching**: All patterns use `(?i)` and `\\b`
+word boundaries (e.g., `"can"` does not match inside `"canteen"`).
+
+```{r}
+#| label: define-word-list
+
+# Helper: build a whole-word, case-insensitive alternation regex
+make_pattern <- function(items) {
+  items_sorted <- items[order(nchar(items), decreasing = TRUE)]
+  escaped      <- str_replace_all(items_sorted, "(\\W)", "\\\\\\1")
+  paste0("(?i)\\b(", paste(escaped, collapse = "|"), ")\\b")
+}
+
+# ── Category definitions ──────────────────────────────────────────────────────
+
+hedges <- c(
+  "in general", "in many cases", "in some cases", "to some extent",
+  "may", "might", "can", "could", "would", "seem", "seems",
+  "appear", "appears", "likely", "unlikely", "possible", "possibly",
+  "probably", "presumably", "apparently", "generally", "largely",
+  "mostly", "tend", "tends", "tended", "tending", "tendencies",
+  "approximate", "approximately", "around", "relatively", "somewhat",
+  "partly", "roughly", "broadly", "perhaps", "maybe",
+  "plausible", "plausibly"
+)
+
+boosters <- c(
+  "without doubt", "without a doubt", "it is clear that",
+  "there is no doubt that",
+  "clearly", "certainly", "definitely", "undoubtedly", "indeed",
+  "in fact", "obvious", "obviously", "evident", "evidently",
+  "demonstrate", "demonstrates", "demonstrated", "show", "shows",
+  "showed", "prove", "proves", "proved", "establish", "establishes",
+  "established", "confirm", "confirms", "confirmed", "always", "never",
+  "must", "surely", "true", "truly"
+)
+
+attitude_markers <- c(
+  "important", "importantly", "significant", "significantly", "crucial",
+  "crucially", "appropriate", "appropriately", "relevant", "useful",
+  "valuable", "essential", "problematic", "challenging", "effective",
+  "beneficial", "interesting", "interestingly", "surprising",
+  "surprisingly", "unfortunate", "unfortunately", "remarkable",
+  "remarkably", "notable", "notably", "clear", "clearly", "worrying",
+  "worryingly", "desirable", "preferable"
+)
+
+self_mentions <- c(
+  "this essay", "this paper", "this study", "this research",
+  "the present study", "the current study", "my analysis",
+  "our analysis", "our findings", "the author", "the author's",
+  "the writer", "the writer's",
+  "I", "me", "my", "mine", "myself", "we", "us", "our", "ours",
+  "ourselves"
+)
+
+# ── Engagement sub-categories (combined into n_engagement later) ──────────────
+
+reader_pronouns <- c(
+  "let us", "let's",
+  "you", "your", "yours", "yourself", "yourselves",
+  "we", "us", "our", "ours", "ourselves", "one", "one's"
+)
+
+directives <- c(
+  "focus on", "look at", "take into account", "bear in mind",
+  "reflect on", "think about", "it should be noted that",
+  "it is important to note that",
+  "consider", "note", "observe", "examine", "compare", "see",
+  "remember", "review", "recognise", "acknowledge"
+)
+
+questions <- c(
+  "can we", "should we", "how can we", "why should",
+  "what does this suggest", "what can be inferred",
+  "how does this relate to",
+  "how", "why", "what", "whether"
+)
+
+appeals_shared_knowledge <- c(
+  "of course", "as we know", "as is well known", "it is well known that",
+  "it is widely accepted that", "it is commonly understood that",
+  "needless to say", "there is no denying that",
+  "everyone knows that", "we can all agree that", "common sense",
+  "naturally", "obviously", "clearly", "surely"
+)
+
+# ── Full word list for counting loop ─────────────────────────────────────────
+word_list <- list(
+  hedges                   = hedges,
+  boosters                 = boosters,
+  attitude_markers         = attitude_markers,
+  self_mentions            = self_mentions,
+  reader_pronouns          = reader_pronouns,
+  directives               = directives,
+  questions                = questions,
+  appeals_shared_knowledge = appeals_shared_knowledge
+)
+
+tibble(
+  category = names(word_list),
+  n_items  = map_int(word_list, length)
+)
+```
+
+::: callout-warning
+**Questions category**: Items such as `"how"`, `"why"`, `"what"`, and
+`"whether"` occur frequently in non-interrogative academic constructions
+(e.g., *"explain why…"*, *"show what…"*). Counts for this sub-category
+should be interpreted with caution. These items are folded into the composite
+Engagement marker column and not reported separately.
+:::
+
+---
+
+## Count metadiscourse items
+
+For each category, the counting function matches phrases first (masking their
+tokens), then counts remaining single-word items. All counting is performed
+on the tag-stripped text.
+
+```{r}
+#| label: count-metadiscourse
+
+count_metadiscourse <- function(text_vec, items) {
+  is_phrase    <- str_detect(items, "\\s")
+  phrases      <- items[is_phrase]
+  single_words <- items[!is_phrase]
+
+  map_int(text_vec, function(txt) {
+    if (is.na(txt)) return(NA_integer_)
+    total <- 0L
+
+    if (length(phrases) > 0) {
+      for (ph in phrases[order(nchar(phrases), decreasing = TRUE)]) {
+        pat   <- paste0("(?i)\\b", str_replace_all(ph, "(\\W)", "\\\\\\1"), "\\b")
+        total <- total + str_count(txt, pat)
+        txt   <- str_replace_all(
+          txt, pat,
+          paste(rep("_MASKED_", str_count(ph, "\\S+")), collapse = " ")
+        )
+      }
+    }
+
+    if (length(single_words) > 0) {
+      total <- total + str_count(txt, make_pattern(single_words))
+    }
+
+    total
+  })
+}
+
+for (cat_name in names(word_list)) {
+  long[[paste0("n_", cat_name)]] <- count_metadiscourse(long$text, word_list[[cat_name]])
+}
+
+names(long)
+```
+
+---
+
+## Combine engagement sub-categories
+
+The four engagement sub-categories (reader pronouns, directives, questions,
+appeals to shared knowledge) are summed into a single composite `n_engagement`
+column for reporting. Sub-category columns are retained for reference.
+
+```{r}
+#| label: engagement-composite
+
+long <- long |>
+  mutate(
+    n_engagement = n_reader_pronouns + n_directives +
+                   n_questions + n_appeals_shared_knowledge
+  )
+```
+
+---
+
+## Normalise to frequency per 1,000 words
+
+Raw counts are normalised by text length to allow fair comparison across
+texts of different lengths.
+
+```{r}
+#| label: normalise
+
+long <- long |>
+  mutate(
+    across(
+      c(n_hedges, n_boosters, n_attitude_markers, n_self_mentions, n_engagement),
+      ~ round((.x / n_words) * 1000, 3),
+      .names = "{.col}_per1k"
+    )
+  )
+```
+
+---
+
+## Inspect counts
+
+```{r}
+#| label: inspect-counts
+
+five_cats_raw  <- c("n_hedges", "n_boosters", "n_attitude_markers",
+                    "n_self_mentions", "n_engagement")
+
+long |>
+  group_by(version) |>
+  summarise(
+    across(
+      all_of(five_cats_raw),
+      list(
+        mean = ~ round(mean(.x, na.rm = TRUE), 2),
+        sd   = ~ round(sd(.x,   na.rm = TRUE), 2)
+      ),
+      .names = "{.col}__{.fn}"
+    )
+  ) |>
+  pivot_longer(-version, names_to = c("category", "stat"), names_sep = "__") |>
+  pivot_wider(names_from = stat, values_from = value) |>
+  mutate(category = str_remove(category, "^n_") |> str_replace_all("_", " ")) |>
+  arrange(category, version)
+```
+
+```{r}
+#| label: inspect-sample
+
+long |>
+  filter(student_id == "S001") |>
+  select(student_id, version, n_words, all_of(five_cats_raw)) |>
+  glimpse()
+```
+
+---
+
+## Figures
+
+All figures use five reporting categories: **Hedges**, **Boosters**,
+**Attitude markers**, **Self-mentions**, and **Engagement markers**
+(composite of reader pronouns, directives, questions, and appeals to shared
+knowledge).
+
+A shared pathway lookup table joins `type` and `pathway2` from final rows
+onto all rows, so original texts correctly inherit their student's pathway
+group for percentage-change calculations.
+
+```{r}
+#| label: shared-setup
+
+# Canonical category order used across all figures
+five_cats <- c("hedges", "boosters", "attitude markers",
+               "self mentions", "engagement")
+
+five_cats_per1k <- paste0(five_cats_raw, "_per1k")
+
+# Pathway lookup: derived from final rows, joined onto all rows
+pathway_lookup <- long |>
+  filter(version == "final") |>
+  select(student_id, type, pathway2)
+
+# Shared ggplot theme
+theme_pub <- function() {
+  theme_minimal(base_size = 12) +
+    theme(
+      legend.position  = "top",
+      strip.text       = element_text(face = "bold"),
+      panel.grid.minor = element_blank(),
+      plot.caption     = element_text(size = 8, colour = "grey50"),
+      plot.title       = element_text(face = "bold")
+    )
+}
+
+engagement_caption <-
+  "Engagement markers = reader pronouns + directives + questions + appeals to shared knowledge"
+
+# Pathway factor levels and colours — defined once, used everywhere
+pathway_levels <- c("AI_only", "AI_assisted", "student_only")
+pathway_labels <- c("AI only", "AI assisted", "Student only")
+pathway_colours <- c("AI only" = "#59A14F", "AI assisted" = "#F28E2B",
+                     "Student only" = "#4E79A7")
+```
+
+### RQ1: Mean metadiscourse counts — original vs final
+
+```{r}
+#| label: fig-rq1-raw
+#| fig-cap: "Mean raw metadiscourse counts by version."
+
+rq1_raw <- long |>
+  group_by(version) |>
+  summarise(
+    across(all_of(five_cats_raw), ~ round(mean(.x, na.rm = TRUE), 2)),
+    .groups = "drop"
+  ) |>
+  pivot_longer(-version, names_to = "category", values_to = "mean_count") |>
+  mutate(
+    category = str_remove(category, "^n_") |> str_replace_all("_", " "),
+    category = factor(category, levels = five_cats)
+  )
+
+ggplot(rq1_raw, aes(x = category, y = mean_count, fill = version)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_manual(
+    values = c("original" = "#4E79A7", "final" = "#F28E2B"),
+    labels = c("Original", "Final")
+  ) +
+  labs(
+    title   = "RQ1: Mean metadiscourse counts — original vs final",
+    caption = engagement_caption,
+    x       = NULL,
+    y       = "Mean count",
+    fill    = "Version"
+  ) +
+  theme_pub()
+
+ggsave(here("images", "RQ1_raw.png"), width = 18, height = 12, units = "cm", dpi = 600)
+```
+
+### RQ1: Mean metadiscourse per 1,000 words — original vs final
+
+```{r}
+#| label: fig-rq1-per1k
+#| fig-cap: "Mean metadiscourse frequency per 1,000 words by version."
+
+rq1_norm <- long |>
+  group_by(version) |>
+  summarise(
+    across(all_of(five_cats_per1k), ~ round(mean(.x, na.rm = TRUE), 2)),
+    .groups = "drop"
+  ) |>
+  pivot_longer(-version, names_to = "category", values_to = "mean_per1k") |>
+  mutate(
+    category = str_remove(category, "^n_") |>
+               str_remove("_per1k") |>
+               str_replace_all("_", " "),
+    category = factor(category, levels = five_cats)
+  )
+
+ggplot(rq1_norm, aes(x = category, y = mean_per1k, fill = version)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_manual(
+    values = c("original" = "#4E79A7", "final" = "#F28E2B"),
+    labels = c("Original", "Final")
+  ) +
+  labs(
+    title   = "RQ1: Mean metadiscourse per 1,000 words — original vs final",
+    caption = engagement_caption,
+    x       = NULL,
+    y       = "Mean count per 1,000 words",
+    fill    = "Version"
+  ) +
+  theme_pub()
+
+ggsave(here("images", "RQ1_per1k.png"), width = 18, height = 12, units = "cm", dpi = 600)
+```
+
+### RQ1: Percentage change original → final
+
+```{r}
+#| label: fig-rq1-pct
+#| fig-cap: "Percentage change in mean metadiscourse from original to final texts."
+
+rq1_pct <- long |>
+  group_by(version) |>
+  summarise(
+    across(all_of(five_cats_raw), ~ mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  ) |>
+  pivot_longer(-version, names_to = "category", values_to = "mean_count") |>
+  pivot_wider(names_from = version, values_from = mean_count) |>
+  mutate(
+    pct_change = round(((final - original) / original) * 100, 1),
+    direction  = if_else(pct_change >= 0, "Increase", "Decrease"),
+    category   = str_remove(category, "^n_") |> str_replace_all("_", " "),
+    category   = factor(category, levels = five_cats)
+  )
+
+# Compute axis expansion so labels are never clipped
+max_abs <- max(abs(rq1_pct$pct_change), na.rm = TRUE)
+x_limit <- max_abs * 1.35
+
+ggplot(rq1_pct, aes(x = fct_reorder(category, pct_change),
+                    y = pct_change, colour = direction)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_segment(
+    aes(xend = fct_reorder(category, pct_change), y = 0, yend = pct_change),
+    linewidth = 1.2
+  ) +
+  geom_point(size = 5) +
+  geom_text(
+    aes(label = paste0(pct_change, "%"),
+        hjust = if_else(pct_change >= 0, -0.25, 1.25)),
+    size = 3.5, show.legend = FALSE
+  ) +
+  scale_colour_manual(values = c("Increase" = "#F28E2B", "Decrease" = "#4E79A7")) +
+  scale_y_continuous(limits = c(-x_limit, x_limit)) +
+  coord_flip(clip = "off") +
+  labs(
+    title   = "RQ1: Percentage change in metadiscourse — original to final",
+    caption = engagement_caption,
+    x       = NULL,
+    y       = "Percentage change (%)",
+    colour  = "Direction"
+  ) +
+  theme_pub()
+
+ggsave(here("images", "RQ1_pct_change.png"), width = 16, height = 10,
+       units = "cm", dpi = 600)
+```
+
+### RQ2: Mean metadiscourse counts in revised texts by revision pathway
+
+```{r}
+#| label: fig-rq2-raw
+#| fig-cap: "Mean raw metadiscourse counts in revised texts by revision pathway."
+
+rq2_raw <- long |>
+  select(-type, -pathway2) |>
+  left_join(pathway_lookup, by = "student_id") |>
+  filter(!is.na(type), version == "final") |>
+  group_by(type) |>
+  summarise(
+    across(all_of(five_cats_raw), ~ round(mean(.x, na.rm = TRUE), 2)),
+    .groups = "drop"
+  ) |>
+  pivot_longer(-type, names_to = "category", values_to = "mean_count") |>
+  mutate(
+    category = str_remove(category, "^n_") |> str_replace_all("_", " "),
+    category = factor(category, levels = five_cats),
+    type     = factor(type, levels = pathway_levels, labels = pathway_labels)
+  )
+
+ggplot(rq2_raw, aes(x = category, y = mean_count, fill = type)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_manual(values = pathway_colours) +
+  labs(
+    title   = "RQ2: Mean metadiscourse counts in revised texts by revision pathway",
+    caption = engagement_caption,
+    x       = NULL,
+    y       = "Mean count",
+    fill    = "Revision pathway"
+  ) +
+  theme_pub()
+
+ggsave(here("images", "RQ2_raw.png"), width = 18, height = 12, units = "cm", dpi = 600)
+```
+
+### RQ2: Mean metadiscourse per 1,000 words by revision pathway
+
+```{r}
+#| label: fig-rq2-per1k
+#| fig-cap: "Mean metadiscourse frequency per 1,000 words in revised texts by revision pathway."
+
+rq2_norm <- long |>
+  select(-type, -pathway2) |>
+  left_join(pathway_lookup, by = "student_id") |>
+  filter(!is.na(type), version == "final") |>
+  group_by(type) |>
+  summarise(
+    across(all_of(five_cats_per1k), ~ round(mean(.x, na.rm = TRUE), 2)),
+    .groups = "drop"
+  ) |>
+  pivot_longer(-type, names_to = "category", values_to = "mean_per1k") |>
+  mutate(
+    category = str_remove(category, "^n_") |>
+               str_remove("_per1k") |>
+               str_replace_all("_", " "),
+    category = factor(category, levels = five_cats),
+    type     = factor(type, levels = pathway_levels, labels = pathway_labels)
+  )
+
+ggplot(rq2_norm, aes(x = category, y = mean_per1k, fill = type)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_manual(values = pathway_colours) +
+  labs(
+    title   = "RQ2: Mean metadiscourse per 1,000 words by revision pathway",
+    caption = engagement_caption,
+    x       = NULL,
+    y       = "Mean count per 1,000 words",
+    fill    = "Revision pathway"
+  ) +
+  theme_pub()
+
+ggsave(here("images", "RQ2_per1k.png"), width = 18, height = 12, units = "cm", dpi = 600)
+```
+
+### RQ2: Percentage change by revision pathway
+
+```{r}
+#| label: fig-rq2-pct
+#| fig-cap: "Percentage change in metadiscourse from original to final, by revision pathway."
+
+rq2_pct <- long |>
+  select(-type, -pathway2) |>
+  left_join(pathway_lookup, by = "student_id") |>
+  filter(!is.na(type)) |>
+  group_by(type, version) |>
+  summarise(
+    across(all_of(five_cats_raw), ~ mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  ) |>
+  pivot_longer(all_of(five_cats_raw), names_to = "category", values_to = "mean_count") |>
+  pivot_wider(names_from = version, values_from = mean_count) |>
+  mutate(
+    pct_change = round(((final - original) / original) * 100, 1),
+    direction  = if_else(pct_change >= 0, "Increase", "Decrease"),
+    category   = str_remove(category, "^n_") |> str_replace_all("_", " "),
+    category   = factor(category, levels = five_cats),
+    type       = factor(type, levels = pathway_levels, labels = pathway_labels)
+  ) |>
+  filter(!is.na(direction))
+
+max_abs_rq2 <- max(abs(rq2_pct$pct_change), na.rm = TRUE)
+x_limit_rq2 <- max_abs_rq2 * 1.35
+
+ggplot(rq2_pct, aes(x = fct_reorder(category, pct_change),
+                    y = pct_change, colour = direction)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_segment(
+    aes(xend = fct_reorder(category, pct_change), y = 0, yend = pct_change),
+    linewidth = 1
+  ) +
+  geom_point(size = 4) +
+  geom_text(
+    aes(label = paste0(pct_change, "%"),
+        hjust = if_else(pct_change >= 0, -0.25, 1.25)),
+    size = 3, show.legend = FALSE
+  ) +
+  scale_colour_manual(values = c("Increase" = "#F28E2B", "Decrease" = "#4E79A7")) +
+  scale_y_continuous(limits = c(-x_limit_rq2, x_limit_rq2)) +
+  facet_wrap(~ type, ncol = 1) +
+  coord_flip(clip = "off") +
+  labs(
+    title   = "RQ2: Percentage change in metadiscourse by revision pathway",
+    caption = engagement_caption,
+    x       = NULL,
+    y       = "Percentage change (%)",
+    colour  = "Direction"
+  ) +
+  theme_pub()
+
+ggsave(here("images", "RQ2_pct_change.png"), width = 16, height = 18,
+       units = "cm", dpi = 600)
+```
+
+---
+
+## Lexical shift figures
+
+These figures show which individual words and phrases within each category
+changed most between original and final texts. Percentage change is
+calculated from mean counts across students. Tokens with a near-zero baseline
+(mean < 0.02) are excluded to prevent inflated percentage changes from
+near-absent items.
+
+### Token-level counts
+
+```{r}
+#| label: token-counts
+
+# Build token lookup: one row per token, per category.
+# Engagement sub-categories are also pooled under a single "engagement" entry.
+token_lookup <- bind_rows(
+  imap_dfr(word_list, ~ tibble(token = .x, category = .y)),
+  tibble(
+    token    = c(reader_pronouns, directives, questions, appeals_shared_knowledge),
+    category = "engagement"
+  )
+)
+
+count_token <- function(text_vec, token) {
+  pat <- paste0("(?i)\\b", str_replace_all(token, "(\\W)", "\\\\\\1"), "\\b")
+  str_count(text_vec, pat)
+}
+
+token_counts <- token_lookup |>
+  mutate(counts = map(token, ~ count_token(long$text, .x))) |>
+  unnest(counts) |>
+  mutate(
+    row_id     = rep(seq_len(nrow(long)), times = nrow(token_lookup)),
+    student_id = long$student_id[row_id],
+    version    = long$version[row_id],
+    n_words    = long$n_words[row_id]
+  ) |>
+  left_join(pathway_lookup, by = "student_id") |>
+  select(student_id, version, type, pathway2, n_words, category, token, count = counts)
+```
+
+### RQ1: Top lexical shifts by category
+
+```{r}
+#| label: fig-rq1-lexical
+#| fig-cap: "Top 5 tokens by absolute percentage change per category (original → final). Tokens with mean baseline frequency < 0.02 excluded."
+
+reporting_cats <- c("hedges", "boosters", "attitude_markers",
+                    "self_mentions", "engagement")
+
+lexical_rq1 <- token_counts |>
+  filter(category %in% reporting_cats) |>
+  group_by(token, category, version) |>
+  summarise(mean_count = mean(count, na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = version, values_from = mean_count, values_fill = 0) |>
+  filter(original > 0.02) |>
+  mutate(
+    pct_change = round(((final - original) / original) * 100, 1),
+    direction  = if_else(pct_change >= 0, "Increase", "Decrease"),
+    category   = str_replace_all(category, "_", " ")
+  ) |>
+  group_by(category) |>
+  slice_max(abs(pct_change), n = 5, with_ties = FALSE) |>
+  ungroup()
+
+ggplot(lexical_rq1, aes(x = reorder(token, pct_change),
+                        y = pct_change, colour = direction)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_segment(
+    aes(xend = reorder(token, pct_change), y = 0, yend = pct_change),
+    linewidth = 0.8
+  ) +
+  geom_point(size = 3) +
+  geom_text(
+    aes(label = paste0(round(pct_change), "%"),
+        hjust = if_else(pct_change >= 0, -0.2, 1.2)),
+    size = 2.8, show.legend = FALSE
+  ) +
+  scale_colour_manual(values = c("Increase" = "#F28E2B", "Decrease" = "#4E79A7")) +
+  facet_wrap(~ category, scales = "free", ncol = 2) +
+  coord_flip(clip = "off") +
+  labs(
+    title   = "RQ1: Top lexical shifts by category — original to final",
+    caption = "Top 5 tokens by absolute % change. Tokens with mean baseline frequency < 0.02 excluded.",
+    x       = NULL,
+    y       = "Percentage change (%)",
+    colour  = "Direction"
+  ) +
+  theme_pub() +
+  theme(plot.margin = margin(5, 30, 5, 5))
+
+ggsave(here("images", "RQ1_lexical_shift.png"),
+       width = 22, height = 24, units = "cm", dpi = 600)
+```
+
+### RQ2: Top lexical shifts by category and revision pathway
+
+```{r}
+#| label: fig-rq2-lexical
+#| fig-cap: "Top 5 tokens by absolute percentage change, by category and revision pathway."
+
+lexical_rq2 <- token_counts |>
+  filter(category %in% reporting_cats, !is.na(type)) |>
+  group_by(token, category, type, version) |>
+  summarise(mean_count = mean(count, na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = version, values_from = mean_count, values_fill = 0) |>
+  filter(original > 0.02) |>
+  mutate(
+    pct_change = round(((final - original) / original) * 100, 1),
+    direction  = if_else(pct_change >= 0, "Increase", "Decrease"),
+    category   = str_replace_all(category, "_", " "),
+    type       = factor(type, levels = pathway_levels, labels = pathway_labels)
+  ) |>
+  group_by(category, type) |>
+  slice_max(abs(pct_change), n = 5, with_ties = FALSE) |>
+  ungroup()
+
+ggplot(lexical_rq2, aes(x = reorder(token, pct_change),
+                        y = pct_change, colour = direction)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_segment(
+    aes(xend = reorder(token, pct_change), y = 0, yend = pct_change),
+    linewidth = 0.7
+  ) +
+  geom_point(size = 3) +
+  geom_text(
+    aes(label = paste0(round(pct_change), "%"),
+        hjust = if_else(pct_change >= 0, -0.2, 1.2)),
+    size = 2.5, show.legend = FALSE
+  ) +
+  scale_colour_manual(values = c("Increase" = "#F28E2B", "Decrease" = "#4E79A7")) +
+  facet_grid(category ~ type, scales = "free_y") +
+  coord_flip(clip = "off") +
+  labs(
+    title   = "RQ2: Top lexical shifts by category and revision pathway",
+    caption = "Top 5 tokens by absolute % change. Tokens with mean baseline frequency < 0.02 excluded.",
+    x       = NULL,
+    y       = "Percentage change (%)",
+    colour  = "Direction"
+  ) +
+  theme_pub() +
+  theme(plot.margin = margin(5, 30, 5, 5))
+
+ggsave(here("images", "RQ2_lexical_shift.png"),
+       width = 26, height = 32, units = "cm", dpi = 600)
+```
+
+---
+
+## Save the prepared dataset
+
+```{r}
+#| label: save-data
+
+saveRDS(long, file = here("data", "01_long_counts.rds"))
+
+write_csv(
+  long |> select(-text),
+  file = here("data", "01_long_counts_no-text.csv")
+)
+
+write_csv(
+  long,
+  file = here("data", "01_long_counts_full.csv")
+)
+
+cat("Saved:\n",
+    "  data/01_long_counts.rds          (", nrow(long), "rows,", ncol(long), "cols)\n",
+    "  data/01_long_counts_no-text.csv  (counts only)\n",
+    "  data/01_long_counts_full.csv     (includes raw text)\n")
+```
+
+---
+
+## Session info
+
+```{r}
+#| label: session-info
+#| code-fold: true
+
+sessionInfo()
+```
