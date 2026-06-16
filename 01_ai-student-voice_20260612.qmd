@@ -637,6 +637,7 @@ if (!file.exists(template_path)) {
 
 ```{r}
 #| label: load-corrected-counts
+#| label: load-corrected-counts
 
 if (file.exists(corrected_path)) {
 
@@ -653,7 +654,7 @@ if (file.exists(corrected_path)) {
     ) |>
     select(student_id, version, category, token, count_manual)
 
-  # Replace automated counts with manual counts where manual is not NA
+  # Replace automated counts with manual counts in token_counts
   token_counts <- token_counts |>
     mutate(category_label = str_replace_all(category, "_", " ")) |>
     left_join(
@@ -667,7 +668,44 @@ if (file.exists(corrected_path)) {
     ) |>
     select(-category_label, -count_manual)
 
+  # ── Reaggregate corrected token counts back up to category totals ──────────
+  # This is the critical step: without this, bar charts and lollipop figures
+  # still use the original automated counts from the count_metadiscourse loop.
+
+  corrected_category_totals <- token_counts |>
+    filter(category %in% c("hedges", "boosters", "attitude_markers",
+                            "self_mentions", "reader_pronouns", "directives",
+                            "questions", "appeals_shared_knowledge")) |>
+    group_by(student_id, version, category) |>
+    summarise(total = sum(count, na.rm = TRUE), .groups = "drop") |>
+    mutate(col_name = paste0("n_", category)) |>
+    select(student_id, version, col_name, total) |>
+    pivot_wider(names_from = col_name, values_from = total)
+
+  # Join corrected totals back into long, replacing automated columns
+  long <- long |>
+    select(-any_of(names(corrected_category_totals)[
+      !names(corrected_category_totals) %in% c("student_id", "version")
+    ])) |>
+    left_join(corrected_category_totals, by = c("student_id", "version"))
+
+  # Recompute engagement composite and normalised columns from corrected totals
+  long <- long |>
+    mutate(
+      n_engagement = n_reader_pronouns + n_directives +
+                     n_questions + n_appeals_shared_knowledge
+    ) |>
+    mutate(
+      across(
+        c(n_hedges, n_boosters, n_attitude_markers,
+          n_self_mentions, n_engagement),
+        ~ round((.x / n_words) * 1000, 3),
+        .names = "{.col}_per1k"
+      )
+    )
+
   cat("STATUS: Using MANUALLY CORRECTED counts from", corrected_path, "\n")
+  cat("Category totals updated in long; all figures will reflect corrections.\n")
 
 } else {
 
